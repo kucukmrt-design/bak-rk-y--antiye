@@ -61,17 +61,18 @@ async function runGeminiWaybillOCR(photoUrl: string) {
   const base64 = buffer.toString("base64");
   const mimeType = imgRes.headers.get("content-type") || "image/jpeg";
 
-  const res = await fetch(
-    `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${apiKey}`,
-    {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        contents: [
-          {
-            parts: [
-              {
-                text: `Bu Türk e-İrsaliye / sevk irsaliyesi / hazır beton fişi görselindeki tüm yazıları dikkatle oku.
+  const res = await fetch("https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent", {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      "x-goog-api-key": apiKey,
+    },
+    body: JSON.stringify({
+      contents: [
+        {
+          parts: [
+            {
+              text: `Bu Türk e-İrsaliye / sevk irsaliyesi / hazır beton fişi görselindeki tüm yazıları dikkatle oku.
 Özellikle şunları bul:
 1. tedarikci: Üstteki/sağdaki satıcı firma adı (örn: Çolakoğlu Metalurji A.Ş., Akçansa vb.)
 2. malzeme: Mal/Hizmet Cinsi sütunundaki ürünler ve çapları (örn: Ø14-Ø16 Nervürlü İnşaat Demiri)
@@ -80,14 +81,13 @@ async function runGeminiWaybillOCR(photoUrl: string) {
 
 Sadece geçerli JSON döndür:
 {"tedarikci": "...", "malzeme": "...", "miktar": "...", "irsaliye_no": "..."}`,
-              },
-              { inline_data: { mime_type: mimeType, data: base64 } },
-            ],
-          },
-        ],
-      }),
-    }
-  );
+            },
+            { inline_data: { mime_type: mimeType, data: base64 } },
+          ],
+        },
+      ],
+    }),
+  });
 
   const data = await res.json();
   if (!res.ok || data.error) {
