@@ -55,6 +55,77 @@ async function deleteRecordAction(formData: FormData) {
   revalidatePath("/");
 }
 
+async function convertPhotoToWaybillAction(formData: FormData) {
+  "use server";
+  const rowId = Number(formData.get("rowId"));
+  const photoUrl = String(formData.get("photoUrl") || "");
+  const saat = String(formData.get("saat") || "");
+  const gonderen = String(formData.get("gonderen") || "");
+  if (!rowId || !photoUrl) return;
+
+  let tedarikci = "Belirtilmemiş";
+  let malzeme = "Malzeme Teslimatı";
+  let miktar = "-";
+  let irsaliye_no = "-";
+
+  try {
+    const imgRes = await fetch(photoUrl);
+    const buffer = Buffer.from(await imgRes.arrayBuffer());
+    const base64 = buffer.toString("base64");
+    const mimeType = imgRes.headers.get("content-type") || "image/jpeg";
+
+    const res = await fetch(
+      `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${process.env.GEMINI_API_KEY}`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          contents: [
+            {
+              parts: [
+                {
+                  text: `Bu inşaat irsaliyesi / fiş belgesini oku ve sadece geçerli JSON döndür: {"tedarikci": "Firma adı", "malzeme": "Malzeme cinsi", "miktar": "Toplam miktar ve birim", "irsaliye_no": "Belge/İrsaliye no"}`,
+                },
+                { inline_data: { mime_type: mimeType, data: base64 } },
+              ],
+            },
+          ],
+          generationConfig: { responseMimeType: "application/json" },
+        }),
+      }
+    );
+    const rawText = (await res.json())?.candidates?.[0]?.content?.parts?.[0]?.text || "{}";
+    const parsed = JSON.parse(rawText.replace(/```json|```/g, "").trim());
+    tedarikci = parsed.tedarikci || tedarikci;
+    malzeme = parsed.malzeme || malzeme;
+    miktar = parsed.miktar || miktar;
+    irsaliye_no = parsed.irsaliye_no || irsaliye_no;
+  } catch {
+    // Fallback values kept
+  }
+
+  const current = (await sql`SELECT fotograflar_json, irsaliyeler_json FROM santiye_defteri WHERE id = ${rowId} LIMIT 1;`).rows[0];
+  if (!current) return;
+
+  const existingPhotos: PhotoEntry[] = Array.isArray(current.fotograflar_json) ? current.fotograflar_json : [];
+  const existingWaybills: WaybillEntry[] = Array.isArray(current.irsaliyeler_json) ? current.irsaliyeler_json : [];
+
+  const updatedPhotos = existingPhotos.filter((p) => p.url !== photoUrl);
+  const updatedWaybills: WaybillEntry[] = [
+    ...existingWaybills,
+    { saat, gonderen, tedarikci, malzeme, miktar, irsaliye_no, foto_url: photoUrl },
+  ];
+
+  await sql`
+    UPDATE santiye_defteri
+    SET
+      fotograflar_json = ${JSON.stringify(updatedPhotos)}::jsonb,
+      irsaliyeler_json = ${JSON.stringify(updatedWaybills)}::jsonb
+    WHERE id = ${rowId};
+  `;
+  revalidatePath("/");
+}
+
 function cleanText(raw: string): string {
   return (raw || "")
     .replace(/\*/g, "")
@@ -85,7 +156,7 @@ export default async function Home() {
     dbError = err instanceof Error ? err.message : "Veritabanı bağlantı hatası";
   }
 
-  const totalPhotos = rows.reduce((acc, r) => acc + (r.fotograflar_json?.length || (r.fotograf_url ? 1 : 0)), 0);
+  const totalPhotos = rows.reduce((acc, r) => acc + (r.fotograflar_json?.length ?? (r.fotograf_url ? 1 : 0)), 0);
   const totalWaybills = rows.reduce((acc, r) => acc + (r.irsaliyeler_json?.length || 0), 0);
 
   return (
@@ -138,7 +209,7 @@ export default async function Home() {
               const tutanakNo = rows.length - index;
               const displayDate = row.gun_anahtari || new Date(row.tarih).toLocaleDateString("tr-TR", { timeZone: "Europe/Istanbul" });
               const displaySenders = formatSenderDisplay(row.gonderen);
-              const photos: PhotoEntry[] = row.fotograflar_json?.length
+              const photos: PhotoEntry[] = Array.isArray(row.fotograflar_json)
                 ? row.fotograflar_json
                 : row.fotograf_url
                 ? [{ url: row.fotograf_url, saat: new Date(row.tarih).toLocaleTimeString("tr-TR", { timeZone: "Europe/Istanbul", hour: "2-digit", minute: "2-digit" }), gonderen: displaySenders || undefined, aciklama: "Saha kaydı" }]
@@ -200,15 +271,39 @@ export default async function Home() {
                           {photos.map((p, i) => {
                             const photoSender = formatSenderDisplay(p.gonderen);
                             return (
-                              <a key={i} href={p.url} target="_blank" rel="noreferrer" style={{ textDecoration: "none", border: "1px solid #e2e8f0", borderRadius: "8px", overflow: "hidden", background: "#f8fafc" }}>
-                                <img src={p.url} alt={p.aciklama} style={{ width: "100%", height: "180px", objectFit: "cover", display: "block" }} />
-                                <div style={{ padding: "8px 10px", fontSize: "12px", color: "#334155" }}>
-                                  <div style={{ fontWeight: 600, color: "#0f172a" }}>
-                                    Saat {p.saat}{photoSender ? ` • ${photoSender}` : ""}
+                              <div key={i} style={{ border: "1px solid #e2e8f0", borderRadius: "8px", overflow: "hidden", background: "#f8fafc", display: "flex", flexDirection: "column", justifyContent: "space-between" }}>
+                                <a href={p.url} target="_blank" rel="noreferrer" style={{ textDecoration: "none", color: "inherit" }}>
+                                  <img src={p.url} alt={p.aciklama} style={{ width: "100%", height: "180px", objectFit: "cover", display: "block" }} />
+                                  <div style={{ padding: "8px 10px", fontSize: "12px", color: "#334155" }}>
+                                    <div style={{ fontWeight: 600, color: "#0f172a" }}>
+                                      Saat {p.saat}{photoSender ? ` • ${photoSender}` : ""}
+                                    </div>
+                                    <div style={{ color: "#475569", marginTop: "2px" }}>{p.aciklama}</div>
                                   </div>
-                                  <div style={{ color: "#475569", marginTop: "2px" }}>{p.aciklama}</div>
-                                </div>
-                              </a>
+                                </a>
+                                <form action={convertPhotoToWaybillAction} style={{ padding: "0 10px 8px 10px", margin: 0 }}>
+                                  <input type="hidden" name="rowId" value={row.id} />
+                                  <input type="hidden" name="photoUrl" value={p.url} />
+                                  <input type="hidden" name="saat" value={p.saat} />
+                                  <input type="hidden" name="gonderen" value={photoSender} />
+                                  <button
+                                    type="submit"
+                                    style={{
+                                      width: "100%",
+                                      background: "#fffbeb",
+                                      border: "1px solid #fcd34d",
+                                      color: "#92400e",
+                                      fontSize: "11px",
+                                      fontWeight: 600,
+                                      padding: "4px 8px",
+                                      borderRadius: "5px",
+                                      cursor: "pointer",
+                                    }}
+                                  >
+                                    📦 İrsaliye Olarak Tabloya İşle
+                                  </button>
+                                </form>
+                              </div>
                             );
                           })}
                         </div>
