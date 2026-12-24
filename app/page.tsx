@@ -84,18 +84,24 @@ async function convertPhotoToWaybillAction(formData: FormData) {
             {
               parts: [
                 {
-                  text: `Bu inşaat irsaliyesi / fiş belgesini oku ve sadece geçerli JSON döndür: {"tedarikci": "Firma adı", "malzeme": "Malzeme cinsi", "miktar": "Toplam miktar ve birim", "irsaliye_no": "Belge/İrsaliye no"}`,
+                  text: `Bu inşaat irsaliyesi / e-irsaliye / fiş belgesini oku ve sadece geçerli JSON döndür: {"tedarikci": "Firma adı", "malzeme": "Malzeme cinsi ve çapları", "miktar": "Toplam miktar ve birim (örn: 18.540 kg)", "irsaliye_no": "Belge/İrsaliye no"}`,
                 },
                 { inline_data: { mime_type: mimeType, data: base64 } },
               ],
             },
           ],
-          generationConfig: { responseMimeType: "application/json" },
+          generationConfig: {
+            responseMimeType: "application/json",
+            thinkingConfig: { thinkingBudget: 0 },
+          },
         }),
       }
     );
-    const rawText = (await res.json())?.candidates?.[0]?.content?.parts?.[0]?.text || "{}";
-    const parsed = JSON.parse(rawText.replace(/```json|```/g, "").trim());
+    const data = await res.json();
+    const parts = data?.candidates?.[0]?.content?.parts || [];
+    const rawText = parts.filter((p: { thought?: boolean; text?: string }) => !p.thought && p.text).map((p: { text: string }) => p.text).join("\n");
+    const jsonMatch = rawText.match(/\{[\s\S]*\}/);
+    const parsed = JSON.parse(jsonMatch ? jsonMatch[0] : rawText);
     tedarikci = parsed.tedarikci || tedarikci;
     malzeme = parsed.malzeme || malzeme;
     miktar = parsed.miktar || miktar;
