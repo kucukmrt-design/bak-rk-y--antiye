@@ -88,17 +88,64 @@ async function downloadAndStoreImage(mediaId: string) {
 }
 
 async function analyzeImageOCR(rawCaption: string, imageData: { base64: string; mimeType: string }) {
-  const prompt = `Aydın&Mirkon&Pera şantiye belge kontrol asistanısın. Görseli ve açıklamayı ("${rawCaption}") incele. Sevk irsaliyesi, hazır beton fişi, kantar fişi veya demir belgesi ise isWaybill: true yap. Sadece JSON döndür: {"isWaybill": boolean, "tedarikci": "Firma adı", "malzeme": "Malzeme cinsi", "miktar": "Miktar ve birim", "irsaliye_no": "Belge no"}`;
+  const forcedWaybill = /irsaliye|fiş|fis|fatura|beton|demir|kantar|makbuz|slip|teslimat|malzeme/i.test(rawCaption);
+
+  const prompt = `Sen Aydın&Mirkon&Pera inşaat şantiyesinin belge ve irsaliye OCR asistanısın.
+Kullanıcı notu: "${rawCaption}"
+
+GÖREV:
+1. Görselde üzerinde yazı, tablo, QR kod, barkod, tutar, metraj, firma adı veya belge numarası bulunan herhangi bir kâğıt, e-irsaliye, sevk irsaliyesi, hazır beton fişi, kantar fişi, demir teslimat belgesi, makbuz veya fatura varsa "isWaybill": true döndür. Sadece açık alan, kalıp, demir donatı, kazı gibi fiziksel şantiye sahası fotoğrafıysa "isWaybill": false döndür.
+2. Belge üzerindeki tüm yazıları dikkatle okuyarak alanları doldur.
+
+Sadece geçerli JSON döndür:
+{
+  "isWaybill": true,
+  "tedarikci": "Belgedeki tedarikçi veya beton/demir firması adı",
+  "malzeme": "Malzeme cinsi ve sınıfı (örn: C30/37 Hazır Beton, Ø14/Ø16 Nervürlü Demir)",
+  "miktar": "Toplam miktar ve birimi (örn: 12 m³, 18.540 kg)",
+  "irsaliye_no": "İrsaliye, fiş veya belge numarası"
+}`;
+
   try {
     const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${GEMINI_API_KEY}`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ contents: [{ parts: [{ text: prompt }, { inline_data: { mime_type: imageData.mimeType, data: imageData.base64 } }] }] }),
+      body: JSON.stringify({
+        contents: [{ parts: [{ text: prompt }, { inline_data: { mime_type: imageData.mimeType, data: imageData.base64 } }] }],
+        generationConfig: { responseMimeType: "application/json" },
+      }),
     });
-    const rawText = (await res.json())?.candidates?.[0]?.content?.parts?.[0]?.text || "{}";
-    return JSON.parse(rawText.replace(/```json|```/g, "").trim());
-  } catch {
-    return { isWaybill: /irsaliye|fiş|fatura|beton|kantar/i.test(rawCaption), tedarikci: "Belirtilmemiş", malzeme: rawCaption || "Malzeme Teslimatı", miktar: "-", irsaliye_no: "-" };
+    const data = await res.json();
+    if (!res.ok || data.error) {
+      return {
+        isWaybill: forcedWaybill,
+        tedarikci: "Belirtilmemiş",
+        malzeme: rawCaption || "Malzeme Teslimatı",
+        miktar: "-",
+        irsaliye_no: "-",
+        debugError: data?.error?.message || `HTTP ${res.status}`,
+      };
+    }
+    const rawText = data?.candidates?.[0]?.content?.parts?.[0]?.text || "{}";
+    const cleaned = rawText.replace(/```json|```/g, "").trim();
+    const parsed = JSON.parse(cleaned);
+    return {
+      isWaybill: forcedWaybill ? true : Boolean(parsed.isWaybill),
+      tedarikci: parsed.tedarikci || "Belirtilmemiş",
+      malzeme: parsed.malzeme || rawCaption || "Malzeme Teslimatı",
+      miktar: parsed.miktar || "-",
+      irsaliye_no: parsed.irsaliye_no || "-",
+      debugError: null,
+    };
+  } catch (e: unknown) {
+    return {
+      isWaybill: forcedWaybill,
+      tedarikci: "Belirtilmemiş",
+      malzeme: rawCaption || "Malzeme Teslimatı",
+      miktar: "-",
+      irsaliye_no: "-",
+      debugError: e instanceof Error ? e.message : "OCR parse hatası",
+    };
   }
 }
 
@@ -111,7 +158,7 @@ async function buildDailyReport(dayKey: string, weather: string, notes: NoteEntr
     ? waybills.map((w) => `- [${w.saat} - Bildiren: ${w.gonderen || "Ekip"}] ${w.tedarikci} | ${w.malzeme} | ${w.miktar} (No: ${w.irsaliye_no})`).join("\n")
     : "Malzeme girişi kaydedilmedi.";
 
-  const prompt = `Kıdemli şantiye şefisin. Aydın&Mirkon&Pera ortaklığının Bakırköy 936 Ada 536 Parsel Kentsel Dönüşüm şantiyesi için gün boyu gelen verileri tek resmî tutanakta birleştir. Her maddenin sonunda veya içinde bilgiyi ileten kişinin adını parantez içinde belirt (örn: Murat Küçük, Tarık Aydın, Mustafa Atlı).
+  const prompt = `Kıdemli şantiye şefisin. Aydın&Mirkon&Pera ortaklığının Bakırköy 936 Ada 536 Parsel Kentsel Dönüşüm şantiyesi için gün boyu gelen verileri tek resmî tutanakta birleştir. Her maddenin sonunda bilgiyi ileten kişinin adını parantez içinde belirt.
 Tarih: ${dayKey} | Hava: ${weather}
 Notlar:\n${notesText}\nİrsaliyeler:\n${waybillsText}
 Tam olarak şu başlıklarla kısa ve teknik yaz:
@@ -126,12 +173,18 @@ Tam olarak şu başlıklarla kısa ve teknik yaz:
   const parts: Array<Record<string, unknown>> = [{ text: prompt }];
   if (latestImage) parts.push({ inline_data: { mime_type: latestImage.mimeType, data: latestImage.base64 } });
 
-  const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${GEMINI_API_KEY}`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ contents: [{ parts }] }),
-  });
-  return (await res.json())?.candidates?.[0]?.content?.parts?.[0]?.text || `📋 *AYDIN&MİRKON&PERA — GÜNLÜK ŞANTİYE DEFTERİ*\n📍 Bakırköy 936 Ada / 536 Parsel\n📅 ${dayKey}\n🌤️ ${weather}\n${notesText}`;
+  try {
+    const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${GEMINI_API_KEY}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ contents: [{ parts }] }),
+    });
+    const text = (await res.json())?.candidates?.[0]?.content?.parts?.[0]?.text;
+    if (text) return text;
+  } catch {
+    // Fallback below
+  }
+  return `📋 *AYDIN&MİRKON&PERA — GÜNLÜK ŞANTİYE DEFTERİ*\n📍 Bakırköy 936 Ada / 536 Parsel\n📅 ${dayKey}\n🌤️ ${weather}\n\n🏗️ *Saha Notları:*\n${notesText}\n\n📦 *İrsaliyeler:*\n${waybillsText}`;
 }
 
 export async function GET(req: NextRequest) {
@@ -184,11 +237,11 @@ export async function POST(req: NextRequest) {
             foto_url: storedImage.url,
           };
           newWaybills.push(wb);
-          replyHeader = `📦 *İRSALİYE İŞLENDİ (${senderName} — ${timeStr})*\n• *Firma:* ${wb.tedarikci}\n• *Malzeme:* ${wb.malzeme}\n• *Miktar:* ${wb.miktar}\n• *Belge No:* ${wb.irsaliye_no}`;
+          replyHeader = `📦 *İRSALİYE TABLOYA İŞLENDİ (${senderName} — ${timeStr})*\n• *Firma:* ${wb.tedarikci}\n• *Malzeme:* ${wb.malzeme}\n• *Miktar:* ${wb.miktar}\n• *Belge No:* ${wb.irsaliye_no}`;
         } else {
           newPhotos.push({ url: storedImage.url, saat: timeStr, gonderen: senderName, aciklama: caption || "Saha imalat fotoğrafı" });
           if (caption) newNotes.push({ saat: timeStr, gonderen: senderName, metin: caption });
-          replyHeader = `📸 *Saha Fotoğrafı Eklendi (${senderName} — ${timeStr})*`;
+          replyHeader = `📸 *Saha Fotoğrafı Eklendi (${senderName} — ${timeStr})*${ocr.debugError ? `\n_(OCR Bilgi: ${ocr.debugError})_` : ""}`;
         }
       }
     } else {
