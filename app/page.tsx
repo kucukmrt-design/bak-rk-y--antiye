@@ -7,12 +7,13 @@ if (!process.env.POSTGRES_URL && process.env.DATABASE_URL) {
 
 export const dynamic = "force-dynamic";
 
-interface PhotoEntry { url: string; saat: string; aciklama: string; }
-interface WaybillEntry { saat: string; tedarikci: string; malzeme: string; miktar: string; irsaliye_no: string; foto_url: string; }
+interface PhotoEntry { url: string; saat: string; gonderen?: string; aciklama: string; }
+interface WaybillEntry { saat: string; gonderen?: string; tedarikci: string; malzeme: string; miktar: string; irsaliye_no: string; foto_url: string; }
 
 interface SantiyeRow {
   id: number;
   gun_anahtari: string | null;
+  gonderen: string | null;
   tarih: string;
   hava_durumu: string;
   resmi_tutanak: string;
@@ -42,15 +43,15 @@ export default async function Home() {
 
   try {
     const res = await sql`
-      SELECT id, gun_anahtari, tarih, hava_durumu, resmi_tutanak, fotograf_url, fotograflar_json, irsaliyeler_json
+      SELECT id, gun_anahtari, gonderen, tarih, hava_durumu, resmi_tutanak, fotograf_url, fotograflar_json, irsaliyeler_json
       FROM santiye_defteri ORDER BY id DESC LIMIT 60;
     `;
     rows = res.rows as SantiyeRow[];
   } catch {
     try {
-      const fb = await sql`SELECT id, tarih, hava_durumu, resmi_tutanak, fotograf_url FROM santiye_defteri ORDER BY id DESC LIMIT 60;`;
+      const fb = await sql`SELECT id, gonderen, tarih, hava_durumu, resmi_tutanak, fotograf_url FROM santiye_defteri ORDER BY id DESC LIMIT 60;`;
       rows = fb.rows.map((r) => ({
-        id: r.id, gun_anahtari: null, tarih: r.tarih, hava_durumu: r.hava_durumu,
+        id: r.id, gun_anahtari: null, gonderen: r.gonderen, tarih: r.tarih, hava_durumu: r.hava_durumu,
         resmi_tutanak: r.resmi_tutanak, fotograf_url: r.fotograf_url, fotograflar_json: null, irsaliyeler_json: null,
       }));
     } catch {
@@ -101,24 +102,30 @@ export default async function Home() {
           </div>
         ) : (
           <div style={{ display: "flex", flexDirection: "column", gap: "26px" }}>
-            {rows.map((row) => {
+            {rows.map((row, index) => {
+              const tutanakNo = rows.length - index;
               const displayDate = row.gun_anahtari || new Date(row.tarih).toLocaleDateString("tr-TR", { timeZone: "Europe/Istanbul" });
               const photos: PhotoEntry[] = row.fotograflar_json?.length
                 ? row.fotograflar_json
                 : row.fotograf_url
-                ? [{ url: row.fotograf_url, saat: new Date(row.tarih).toLocaleTimeString("tr-TR", { timeZone: "Europe/Istanbul", hour: "2-digit", minute: "2-digit" }), aciklama: "Saha kaydı" }]
+                ? [{ url: row.fotograf_url, saat: new Date(row.tarih).toLocaleTimeString("tr-TR", { timeZone: "Europe/Istanbul", hour: "2-digit", minute: "2-digit" }), gonderen: row.gonderen || undefined, aciklama: "Saha kaydı" }]
                 : [];
               const waybills: WaybillEntry[] = row.irsaliyeler_json || [];
 
               return (
                 <article key={row.id} style={{ background: "#fff", border: "1px solid #cbd5e1", borderRadius: "10px", overflow: "hidden", boxShadow: "0 2px 6px rgba(15,23,42,0.05)" }}>
                   <div style={{ background: "#f8fafc", borderBottom: "1px solid #e2e8f0", padding: "14px 20px", display: "flex", flexWrap: "wrap", justifyContent: "space-between", alignItems: "center", gap: "10px" }}>
-                    <div style={{ display: "flex", alignItems: "center", gap: "10px" }}>
+                    <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: "10px" }}>
                       <span style={{ background: "#0f172a", color: "#fff", fontSize: "12px", fontWeight: 700, padding: "4px 10px", borderRadius: "6px" }}>
-                        TUTANAK #{String(row.id).padStart(2, "0")}
+                        TUTANAK #{String(tutanakNo).padStart(2, "0")}
                       </span>
                       <strong style={{ fontSize: "16px" }}>{displayDate}</strong>
                       <span style={{ fontSize: "12.5px", color: "#64748b" }}>• 936 Ada / 536 Parsel</span>
+                      {row.gonderen && (
+                        <span style={{ background: "#f1f5f9", border: "1px solid #cbd5e1", color: "#334155", fontSize: "12px", fontWeight: 600, padding: "3px 9px", borderRadius: "5px" }}>
+                          👤 {row.gonderen}
+                        </span>
+                      )}
                     </div>
 
                     <div style={{ display: "flex", alignItems: "center", gap: "8px" }}>
@@ -161,7 +168,10 @@ export default async function Home() {
                             <a key={i} href={p.url} target="_blank" rel="noreferrer" style={{ textDecoration: "none", border: "1px solid #e2e8f0", borderRadius: "8px", overflow: "hidden", background: "#f8fafc" }}>
                               <img src={p.url} alt={p.aciklama} style={{ width: "100%", height: "180px", objectFit: "cover", display: "block" }} />
                               <div style={{ padding: "8px 10px", fontSize: "12px", color: "#334155" }}>
-                                <strong style={{ color: "#0f172a" }}>Saat {p.saat}</strong> — {p.aciklama}
+                                <div style={{ fontWeight: 600, color: "#0f172a" }}>
+                                  Saat {p.saat}{p.gonderen ? ` • ${p.gonderen}` : ""}
+                                </div>
+                                <div style={{ color: "#475569", marginTop: "2px" }}>{p.aciklama}</div>
                               </div>
                             </a>
                           ))}
@@ -179,6 +189,7 @@ export default async function Home() {
                             <thead>
                               <tr style={{ background: "#fffbeb", borderBottom: "1px solid #fde68a", color: "#92400e" }}>
                                 <th style={{ padding: "9px 12px" }}>Saat</th>
+                                <th style={{ padding: "9px 12px" }}>Bildiren</th>
                                 <th style={{ padding: "9px 12px" }}>Firma</th>
                                 <th style={{ padding: "9px 12px" }}>Malzeme</th>
                                 <th style={{ padding: "9px 12px" }}>Miktar</th>
@@ -190,6 +201,7 @@ export default async function Home() {
                               {waybills.map((w, idx) => (
                                 <tr key={idx} style={{ borderBottom: "1px solid #f1f5f9" }}>
                                   <td style={{ padding: "9px 12px", fontWeight: 600 }}>{w.saat}</td>
+                                  <td style={{ padding: "9px 12px", fontWeight: 500, color: "#0f172a" }}>{w.gonderen || "-"}</td>
                                   <td style={{ padding: "9px 12px" }}>{w.tedarikci}</td>
                                   <td style={{ padding: "9px 12px" }}>{w.malzeme}</td>
                                   <td style={{ padding: "9px 12px", fontWeight: 700, color: "#047857" }}>{w.miktar}</td>
@@ -208,9 +220,9 @@ export default async function Home() {
                     )}
                   </div>
 
-                  <div style={{ background: "#f8fafc", borderTop: "1px solid #e2e8f0", padding: "10px 24px", display: "flex", justifyContent: "space-between", fontSize: "12px", color: "#64748b" }}>
+                  <div style={{ background: "#f8fafc", borderTop: "1px solid #e2e8f0", padding: "10px 24px", display: "flex", flexWrap: "wrap", justifyContent: "space-between", gap: "8px", fontSize: "12px", color: "#64748b" }}>
                     <span>Aydın&amp;Mirkon&amp;Pera • Şantiye Kontrol Defteri</span>
-                    <span>Bakırköy 936 Ada / 536 Parsel</span>
+                    <span>{row.gonderen ? `Kayıt Girenler: ${row.gonderen} • ` : ""}Bakırköy 936 Ada / 536 Parsel</span>
                   </div>
                 </article>
               );
