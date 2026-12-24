@@ -47,6 +47,7 @@ async function ensureSchema() {
   await sql`ALTER TABLE santiye_defteri ADD COLUMN IF NOT EXISTS notlar_json JSONB DEFAULT '[]'::jsonb;`;
   await sql`ALTER TABLE santiye_defteri ADD COLUMN IF NOT EXISTS fotograflar_json JSONB DEFAULT '[]'::jsonb;`;
   await sql`ALTER TABLE santiye_defteri ADD COLUMN IF NOT EXISTS irsaliyeler_json JSONB DEFAULT '[]'::jsonb;`;
+  await sql`ALTER TABLE santiye_defteri ADD COLUMN IF NOT EXISTS islenen_mesajlar JSONB DEFAULT '[]'::jsonb;`;
 }
 
 async function getBakirkoyWeather(): Promise<string> {
@@ -204,6 +205,14 @@ Tam olarak şu başlıklarla kısa ve teknik yaz:
   return `📋 *AYDIN&MİRKON&PERA — GÜNLÜK ŞANTİYE DEFTERİ*\n📍 Bakırköy 936 Ada / 536 Parsel\n📅 ${dayKey}\n🌤️ ${weather}\n\n🏗️ *Saha Notları:*\n${notesText}\n\n📦 *İrsaliyeler:*\n${waybillsText}`;
 }
 
+async function sendWhatsAppText(phoneNumberId: string, to: string, body: string) {
+  await fetch(`https://graph.facebook.com/v21.0/${phoneNumberId}/messages`, {
+    method: "POST",
+    headers: { Authorization: `Bearer ${WHATSAPP_TOKEN}`, "Content-Type": "application/json" },
+    body: JSON.stringify({ messaging_product: "whatsapp", to, type: "text", text: { body } }),
+  });
+}
+
 export async function GET(req: NextRequest) {
   const { searchParams } = new URL(req.url);
   if (searchParams.get("hub.mode") === "subscribe" && searchParams.get("hub.verify_token") === VERIFY_TOKEN) {
@@ -220,6 +229,7 @@ export async function POST(req: NextRequest) {
     const phoneNumberId = value?.metadata?.phone_number_id;
     if (!message || !phoneNumberId) return NextResponse.json({ status: "ignored" }, { status: 200 });
 
+    const messageId: string = message.id || "";
     const rawFrom = message.from;
     const profileName = value?.contacts?.[0]?.profile?.name;
     const senderName = resolveSenderName(rawFrom, profileName);
@@ -230,15 +240,41 @@ export async function POST(req: NextRequest) {
 
     await ensureSchema();
 
+    // Aynı mesajın WhatsApp webhook tekrarıyla ikinci kez işlenmesini önle
+    if (messageId) {
+      const dupCheck = await sql`
+        SELECT 1 FROM santiye_defteri
+        WHERE gun_anahtari = ${dayKey}
+          AND islenen_mesajlar @> ${JSON.stringify([messageId])}::jsonb
+        LIMIT 1;
+      `;
+      if (dupCheck.rows.length > 0) {
+        return NextResponse.json({ status: "duplicate_ignored" }, { status: 200 });
+      }
+    }
+
+    // Kullanıcı sadece "rapor" veya "tutanak" yazdıysa o günün güncel özetini WhatsApp'tan gönder
+    if (message.type === "text") {
+      const cmd = message.text.body.trim().toLowerCase();
+      if (cmd === "rapor" || cmd === "tutanak" || cmd === "özet" || cmd === "ozet") {
+        const existing = (await sql`SELECT resmi_tutanak FROM santiye_defteri WHERE gun_anahtari = ${dayKey} LIMIT 1;`).rows[0];
+        const msg = existing?.resmi_tutanak
+          ? `${existing.resmi_tutanak}\n\n🌐 Panel: https://bakirkoysantiye.vercel.app`
+          : `ℹ️ ${dayKey} tarihi için henüz kayıt bulunmuyor.\n🌐 Panel: https://bakirkoysantiye.vercel.app`;
+        await sendWhatsAppText(phoneNumberId, rawFrom, msg);
+        return NextResponse.json({ status: "report_sent" }, { status: 200 });
+      }
+    }
+
     const newNotes: NoteEntry[] = [];
     const newPhotos: PhotoEntry[] = [];
     const newWaybills: WaybillEntry[] = [];
     let storedImage: { url: string; base64: string; mimeType: string } | null = null;
-    let replyHeader = "";
+    let shortConfirmation = "";
 
     if (message.type === "text") {
       newNotes.push({ saat: timeStr, gonderen: senderName, metin: message.text.body.trim() });
-      replyHeader = `✅ *Saha Notu Eklendi (${senderName} — ${timeStr})*`;
+      shortConfirmation = `✅ Not eklendi (${senderName} • ${timeStr})\n_(Güncel tutanağı görmek için "rapor" yazabilirsiniz)_`;
     } else if (message.type === "image") {
       const caption = (message.image?.caption || "").trim();
       storedImage = await downloadAndStoreImage(message.image.id);
@@ -254,11 +290,11 @@ export async function POST(req: NextRequest) {
             foto_url: storedImage.url,
           };
           newWaybills.push(wb);
-          replyHeader = `📦 *İRSALİYE TABLOYA İŞLENDİ (${senderName} — ${timeStr})*\n• *Firma:* ${wb.tedarikci}\n• *Malzeme:* ${wb.malzeme}\n• *Miktar:* ${wb.miktar}\n• *Belge No:* ${wb.irsaliye_no}`;
+          shortConfirmation = `📦 İrsaliye işlendi (${senderName} • ${timeStr})\n• ${wb.tedarikci} | ${wb.malzeme} | ${wb.miktar} (No: ${wb.irsaliye_no})`;
         } else {
           newPhotos.push({ url: storedImage.url, saat: timeStr, gonderen: senderName, aciklama: caption || "Saha imalat fotoğrafı" });
           if (caption) newNotes.push({ saat: timeStr, gonderen: senderName, metin: caption });
-          replyHeader = `📸 *Saha Fotoğrafı Eklendi (${senderName} — ${timeStr})*${ocr.debugError ? `\n_(OCR Bilgi: ${ocr.debugError})_` : ""}`;
+          shortConfirmation = `📸 Saha fotoğrafı eklendi (${senderName} • ${timeStr})${ocr.debugError ? `\n_(OCR Bilgi: ${ocr.debugError})_` : ""}`;
         }
       }
     } else {
@@ -267,16 +303,18 @@ export async function POST(req: NextRequest) {
 
     const weather = await getBakirkoyWeather();
     const primaryPhoto = newPhotos[0]?.url || newWaybills[0]?.foto_url || null;
+    const processedMsgArr = messageId ? [messageId] : [];
 
     const upserted = await sql`
       INSERT INTO santiye_defteri (
         gun_anahtari, gonderen, hava_durumu, ham_not, resmi_tutanak,
-        fotograf_url, notlar_json, fotograflar_json, irsaliyeler_json
+        fotograf_url, notlar_json, fotograflar_json, irsaliyeler_json, islenen_mesajlar
       )
       VALUES (
         ${dayKey}, ${senderName}, ${weather}, '', '',
         ${primaryPhoto}, ${JSON.stringify(newNotes)}::jsonb,
-        ${JSON.stringify(newPhotos)}::jsonb, ${JSON.stringify(newWaybills)}::jsonb
+        ${JSON.stringify(newPhotos)}::jsonb, ${JSON.stringify(newWaybills)}::jsonb,
+        ${JSON.stringify(processedMsgArr)}::jsonb
       )
       ON CONFLICT (gun_anahtari) DO UPDATE SET
         hava_durumu = EXCLUDED.hava_durumu,
@@ -288,7 +326,8 @@ export async function POST(req: NextRequest) {
         fotograf_url = COALESCE(santiye_defteri.fotograf_url, EXCLUDED.fotograf_url),
         notlar_json = COALESCE(santiye_defteri.notlar_json, '[]'::jsonb) || EXCLUDED.notlar_json,
         fotograflar_json = COALESCE(santiye_defteri.fotograflar_json, '[]'::jsonb) || EXCLUDED.fotograflar_json,
-        irsaliyeler_json = COALESCE(santiye_defteri.irsaliyeler_json, '[]'::jsonb) || EXCLUDED.irsaliyeler_json
+        irsaliyeler_json = COALESCE(santiye_defteri.irsaliyeler_json, '[]'::jsonb) || EXCLUDED.irsaliyeler_json,
+        islenen_mesajlar = COALESCE(santiye_defteri.islenen_mesajlar, '[]'::jsonb) || EXCLUDED.islenen_mesajlar
       RETURNING id, notlar_json, fotograflar_json, irsaliyeler_json;
     `;
 
@@ -302,11 +341,7 @@ export async function POST(req: NextRequest) {
 
     await sql`UPDATE santiye_defteri SET ham_not=${allRaw}, resmi_tutanak=${report} WHERE id=${updatedRow.id};`;
 
-    await fetch(`https://graph.facebook.com/v21.0/${phoneNumberId}/messages`, {
-      method: "POST",
-      headers: { Authorization: `Bearer ${WHATSAPP_TOKEN}`, "Content-Type": "application/json" },
-      body: JSON.stringify({ messaging_product: "whatsapp", to: rawFrom, type: "text", text: { body: `${replyHeader}\n\n${report}` } }),
-    });
+    await sendWhatsAppText(phoneNumberId, rawFrom, shortConfirmation);
 
     return NextResponse.json({ status: "ok" }, { status: 200 });
   } catch (error) {
