@@ -1,11 +1,36 @@
 import { sql } from "@vercel/postgres";
-import { revalidatePath } from "next/cache";
+import { revalidatePath, unstable_noStore as noStore } from "next/cache";
 
 if (!process.env.POSTGRES_URL && process.env.DATABASE_URL) {
   process.env.POSTGRES_URL = process.env.DATABASE_URL;
 }
 
 export const dynamic = "force-dynamic";
+export const revalidate = 0;
+
+const EKIP_REHBERI: Record<string, string> = {
+  "905350294217": "Murat Küçük",
+  "905334645025": "Tarık Aydın",
+  "905321745240": "Mustafa Atlı",
+};
+
+function formatSenderDisplay(raw: string | null | undefined): string {
+  if (!raw) return "";
+  return raw
+    .split(",")
+    .map((part) => {
+      const trimmed = part.trim();
+      const digits = trimmed.replace(/\D/g, "");
+      if (digits.length >= 10) {
+        const last10 = digits.slice(-10);
+        const found = Object.keys(EKIP_REHBERI).find((k) => k.endsWith(last10));
+        if (found) return EKIP_REHBERI[found];
+      }
+      return trimmed;
+    })
+    .filter((v, i, arr) => v && arr.indexOf(v) === i)
+    .join(", ");
+}
 
 interface PhotoEntry { url: string; saat: string; gonderen?: string; aciklama: string; }
 interface WaybillEntry { saat: string; gonderen?: string; tedarikci: string; malzeme: string; miktar: string; irsaliye_no: string; foto_url: string; }
@@ -39,24 +64,25 @@ function cleanText(raw: string): string {
 }
 
 export default async function Home() {
+  noStore();
   let rows: SantiyeRow[] = [];
+  let dbError: string | null = null;
 
   try {
+    await sql`ALTER TABLE santiye_defteri ADD COLUMN IF NOT EXISTS gun_anahtari TEXT;`;
+    await sql`ALTER TABLE santiye_defteri ADD COLUMN IF NOT EXISTS notlar_json JSONB DEFAULT '[]'::jsonb;`;
+    await sql`ALTER TABLE santiye_defteri ADD COLUMN IF NOT EXISTS fotograflar_json JSONB DEFAULT '[]'::jsonb;`;
+    await sql`ALTER TABLE santiye_defteri ADD COLUMN IF NOT EXISTS irsaliyeler_json JSONB DEFAULT '[]'::jsonb;`;
+
     const res = await sql`
       SELECT id, gun_anahtari, gonderen, tarih, hava_durumu, resmi_tutanak, fotograf_url, fotograflar_json, irsaliyeler_json
-      FROM santiye_defteri ORDER BY id DESC LIMIT 60;
+      FROM santiye_defteri
+      ORDER BY id DESC
+      LIMIT 60;
     `;
     rows = res.rows as SantiyeRow[];
-  } catch {
-    try {
-      const fb = await sql`SELECT id, gonderen, tarih, hava_durumu, resmi_tutanak, fotograf_url FROM santiye_defteri ORDER BY id DESC LIMIT 60;`;
-      rows = fb.rows.map((r) => ({
-        id: r.id, gun_anahtari: null, gonderen: r.gonderen, tarih: r.tarih, hava_durumu: r.hava_durumu,
-        resmi_tutanak: r.resmi_tutanak, fotograf_url: r.fotograf_url, fotograflar_json: null, irsaliyeler_json: null,
-      }));
-    } catch {
-      rows = [];
-    }
+  } catch (err: unknown) {
+    dbError = err instanceof Error ? err.message : "Veritabanı bağlantı hatası";
   }
 
   const totalPhotos = rows.reduce((acc, r) => acc + (r.fotograflar_json?.length || (r.fotograf_url ? 1 : 0)), 0);
@@ -96,6 +122,12 @@ export default async function Home() {
       </header>
 
       <main style={{ maxWidth: "1040px", margin: "0 auto", padding: "28px 20px 60px" }}>
+        {dbError && (
+          <div style={{ background: "#fef2f2", border: "1px solid #fecaca", color: "#991b1b", borderRadius: "8px", padding: "14px 18px", marginBottom: "20px", fontSize: "13px" }}>
+            <strong>Veritabanı Hatası:</strong> {dbError}
+          </div>
+        )}
+
         {rows.length === 0 ? (
           <div style={{ background: "#fff", border: "1px dashed #94a3b8", borderRadius: "10px", padding: "48px 24px", textAlign: "center", color: "#475569" }}>
             Henüz kayıt bulunmuyor. WhatsApp şantiye hattından not, fotoğraf veya irsaliye gönderdiğinizde günlük tutanak burada oluşur.
@@ -105,10 +137,11 @@ export default async function Home() {
             {rows.map((row, index) => {
               const tutanakNo = rows.length - index;
               const displayDate = row.gun_anahtari || new Date(row.tarih).toLocaleDateString("tr-TR", { timeZone: "Europe/Istanbul" });
+              const displaySenders = formatSenderDisplay(row.gonderen);
               const photos: PhotoEntry[] = row.fotograflar_json?.length
                 ? row.fotograflar_json
                 : row.fotograf_url
-                ? [{ url: row.fotograf_url, saat: new Date(row.tarih).toLocaleTimeString("tr-TR", { timeZone: "Europe/Istanbul", hour: "2-digit", minute: "2-digit" }), gonderen: row.gonderen || undefined, aciklama: "Saha kaydı" }]
+                ? [{ url: row.fotograf_url, saat: new Date(row.tarih).toLocaleTimeString("tr-TR", { timeZone: "Europe/Istanbul", hour: "2-digit", minute: "2-digit" }), gonderen: displaySenders || undefined, aciklama: "Saha kaydı" }]
                 : [];
               const waybills: WaybillEntry[] = row.irsaliyeler_json || [];
 
@@ -121,9 +154,9 @@ export default async function Home() {
                       </span>
                       <strong style={{ fontSize: "16px" }}>{displayDate}</strong>
                       <span style={{ fontSize: "12.5px", color: "#64748b" }}>• 936 Ada / 536 Parsel</span>
-                      {row.gonderen && (
+                      {displaySenders && (
                         <span style={{ background: "#f1f5f9", border: "1px solid #cbd5e1", color: "#334155", fontSize: "12px", fontWeight: 600, padding: "3px 9px", borderRadius: "5px" }}>
-                          👤 {row.gonderen}
+                          👤 {displaySenders}
                         </span>
                       )}
                     </div>
@@ -164,17 +197,20 @@ export default async function Home() {
                           Saha İmalat Fotoğrafları ({photos.length} Adet)
                         </div>
                         <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fill, minmax(220px, 1fr))", gap: "12px" }}>
-                          {photos.map((p, i) => (
-                            <a key={i} href={p.url} target="_blank" rel="noreferrer" style={{ textDecoration: "none", border: "1px solid #e2e8f0", borderRadius: "8px", overflow: "hidden", background: "#f8fafc" }}>
-                              <img src={p.url} alt={p.aciklama} style={{ width: "100%", height: "180px", objectFit: "cover", display: "block" }} />
-                              <div style={{ padding: "8px 10px", fontSize: "12px", color: "#334155" }}>
-                                <div style={{ fontWeight: 600, color: "#0f172a" }}>
-                                  Saat {p.saat}{p.gonderen ? ` • ${p.gonderen}` : ""}
+                          {photos.map((p, i) => {
+                            const photoSender = formatSenderDisplay(p.gonderen);
+                            return (
+                              <a key={i} href={p.url} target="_blank" rel="noreferrer" style={{ textDecoration: "none", border: "1px solid #e2e8f0", borderRadius: "8px", overflow: "hidden", background: "#f8fafc" }}>
+                                <img src={p.url} alt={p.aciklama} style={{ width: "100%", height: "180px", objectFit: "cover", display: "block" }} />
+                                <div style={{ padding: "8px 10px", fontSize: "12px", color: "#334155" }}>
+                                  <div style={{ fontWeight: 600, color: "#0f172a" }}>
+                                    Saat {p.saat}{photoSender ? ` • ${photoSender}` : ""}
+                                  </div>
+                                  <div style={{ color: "#475569", marginTop: "2px" }}>{p.aciklama}</div>
                                 </div>
-                                <div style={{ color: "#475569", marginTop: "2px" }}>{p.aciklama}</div>
-                              </div>
-                            </a>
-                          ))}
+                              </a>
+                            );
+                          })}
                         </div>
                       </div>
                     )}
@@ -201,7 +237,7 @@ export default async function Home() {
                               {waybills.map((w, idx) => (
                                 <tr key={idx} style={{ borderBottom: "1px solid #f1f5f9" }}>
                                   <td style={{ padding: "9px 12px", fontWeight: 600 }}>{w.saat}</td>
-                                  <td style={{ padding: "9px 12px", fontWeight: 500, color: "#0f172a" }}>{w.gonderen || "-"}</td>
+                                  <td style={{ padding: "9px 12px", fontWeight: 500, color: "#0f172a" }}>{formatSenderDisplay(w.gonderen) || "-"}</td>
                                   <td style={{ padding: "9px 12px" }}>{w.tedarikci}</td>
                                   <td style={{ padding: "9px 12px" }}>{w.malzeme}</td>
                                   <td style={{ padding: "9px 12px", fontWeight: 700, color: "#047857" }}>{w.miktar}</td>
@@ -222,7 +258,7 @@ export default async function Home() {
 
                   <div style={{ background: "#f8fafc", borderTop: "1px solid #e2e8f0", padding: "10px 24px", display: "flex", flexWrap: "wrap", justifyContent: "space-between", gap: "8px", fontSize: "12px", color: "#64748b" }}>
                     <span>Aydın&amp;Mirkon&amp;Pera • Şantiye Kontrol Defteri</span>
-                    <span>{row.gonderen ? `Kayıt Girenler: ${row.gonderen} • ` : ""}Bakırköy 936 Ada / 536 Parsel</span>
+                    <span>{displaySenders ? `Kayıt Girenler: ${displaySenders} • ` : ""}Bakırköy 936 Ada / 536 Parsel</span>
                   </div>
                 </article>
               );
