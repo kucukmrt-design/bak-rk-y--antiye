@@ -8,6 +8,8 @@ if (!process.env.POSTGRES_URL && process.env.DATABASE_URL) {
 export const dynamic = "force-dynamic";
 export const revalidate = 0;
 
+const GEMINI_MODEL = "gemini-3.5-flash-lite";
+
 const EKIP_REHBERI: Record<string, string> = {
   "905350294217": "Murat Küçük",
   "905334645025": "Tarık Aydın",
@@ -61,7 +63,7 @@ async function runGeminiWaybillOCR(photoUrl: string) {
   const base64 = buffer.toString("base64");
   const mimeType = imgRes.headers.get("content-type") || "image/jpeg";
 
-  const res = await fetch("https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent", {
+  const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${GEMINI_MODEL}:generateContent`, {
     method: "POST",
     headers: {
       "Content-Type": "application/json",
