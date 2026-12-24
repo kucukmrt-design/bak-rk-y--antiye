@@ -1,4 +1,5 @@
 import { sql } from "@vercel/postgres";
+import { revalidatePath } from "next/cache";
 
 if (!process.env.POSTGRES_URL && process.env.DATABASE_URL) {
   process.env.POSTGRES_URL = process.env.DATABASE_URL;
@@ -18,6 +19,14 @@ interface SantiyeRow {
   fotograf_url: string | null;
   fotograflar_json: PhotoEntry[] | null;
   irsaliyeler_json: WaybillEntry[] | null;
+}
+
+async function deleteRecordAction(formData: FormData) {
+  "use server";
+  const id = Number(formData.get("id"));
+  if (!id || Number.isNaN(id)) return;
+  await sql`DELETE FROM santiye_defteri WHERE id = ${id};`;
+  revalidatePath("/");
 }
 
 function cleanText(raw: string): string {
@@ -111,9 +120,30 @@ export default async function Home() {
                       <strong style={{ fontSize: "16px" }}>{displayDate}</strong>
                       <span style={{ fontSize: "12.5px", color: "#64748b" }}>• 936 Ada / 536 Parsel</span>
                     </div>
-                    <span style={{ background: "#eff6ff", border: "1px solid #bfdbfe", color: "#1e40af", fontSize: "12.5px", fontWeight: 500, padding: "4px 12px", borderRadius: "6px" }}>
-                      🌤️ {row.hava_durumu}
-                    </span>
+
+                    <div style={{ display: "flex", alignItems: "center", gap: "8px" }}>
+                      <span style={{ background: "#eff6ff", border: "1px solid #bfdbfe", color: "#1e40af", fontSize: "12.5px", fontWeight: 500, padding: "4px 12px", borderRadius: "6px" }}>
+                        🌤️ {row.hava_durumu}
+                      </span>
+                      <form action={deleteRecordAction} style={{ margin: 0 }}>
+                        <input type="hidden" name="id" value={row.id} />
+                        <button
+                          type="submit"
+                          style={{
+                            background: "#fef2f2",
+                            border: "1px solid #fecaca",
+                            color: "#b91c1c",
+                            fontSize: "12px",
+                            fontWeight: 600,
+                            padding: "5px 11px",
+                            borderRadius: "6px",
+                            cursor: "pointer",
+                          }}
+                        >
+                          Sil
+                        </button>
+                      </form>
+                    </div>
                   </div>
 
                   <div style={{ padding: "20px 24px" }}>
