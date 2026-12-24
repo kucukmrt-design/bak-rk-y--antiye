@@ -1,111 +1,50 @@
-import { NextRequest, NextResponse } from 'next/server';
-import { createClient } from '@supabase/supabase-js';
+import { NextRequest, NextResponse } from "next/server";
+import { sql } from "@vercel/postgres";
+import { put } from "@vercel/blob";
 
-const supabase = createClient(
-  process.env.NEXT_PUBLIC_SUPABASE_URL!,
-  process.env.SUPABASE_SERVICE_ROLE_KEY!
-);
-
-// Meta WhatsApp Webhook Doğrulaması
-export async function GET(req: NextRequest) {
-  const { searchParams } = new URL(req.url);
-  if (
-    searchParams.get('hub.mode') === 'subscribe' &&
-    searchParams.get('hub.verify_token') === process.env.WHATSAPP_VERIFY_TOKEN
-  ) {
-    return new NextResponse(searchParams.get('hub.challenge'), { status: 200 });
-  }
-  return new NextResponse('Yetkisiz İstek', { status: 403 });
+if (!process.env.POSTGRES_URL && process.env.DATABASE_URL) {
+  process.env.POSTGRES_URL = process.env.DATABASE_URL;
 }
 
-// WhatsApp Mesaj ve Fotoğraf Yakalayıcı
-export async function POST(req: NextRequest) {
-  try {
-    const body = await req.json();
-    const message = body.entry?.[0]?.changes?.[0]?.value?.messages?.[0];
-    if (!message) return NextResponse.json({ status: 'ok' });
+const VERIFY_TOKEN = process.env.WHATSAPP_VERIFY_TOKEN || "bakirkoy_santiye_2026";
+const WHATSAPP_TOKEN = process.env.WHATSAPP_TOKEN!;
+const GEMINI_API_KEY = process.env.GEMINI_API_KEY!;
 
-    const sender = message.from;
-    let rawText = '';
-    let publicFotoUrl = '';
-
-    // Fotoğraf varsa WhatsApp üzerinden indir ve Supabase Storage'a yükle
-    if (message.type === 'image') {
-      rawText = message.image.caption || 'Sahadan görsel kayıt paylaşıldı.';
-      const mediaId = message.image.id;
-
-      const mediaRes = await fetch(`https://graph.facebook.com/v21.0/${mediaId}`, {
-        headers: { Authorization: `Bearer ${process.env.WHATSAPP_TOKEN}` },
-      });
-      const mediaData = await mediaRes.json();
-
-      if (mediaData.url) {
-        const imgRes = await fetch(mediaData.url, {
-          headers: { Authorization: `Bearer ${process.env.WHATSAPP_TOKEN}` },
-        });
-        const imgBuffer = Buffer.from(await imgRes.arrayBuffer());
-
-        const fileName = `${Date.now()}-${mediaId}.jpg`;
-        await supabase.storage.from('santiye-fotolar').upload(fileName, imgBuffer, {
-          contentType: 'image/jpeg',
-        });
-
-        const { data: urlData } = supabase.storage
-          .from('santiye-fotolar')
-          .getPublicUrl(fileName);
-        publicFotoUrl = urlData.publicUrl;
-      }
-    } else if (message.type === 'text') {
-      rawText = message.text.body;
-    } else {
-      return NextResponse.json({ status: 'unsupported_type' });
-    }
-
-    // Gemini API ile Resmi Şantiye Defteri Maddesine Dönüştür
-    const prompt = `Sen "Tarık Aydın & Pera Partners Adi Ortaklığı"nın teknik şantiye şefisin. Sahadan WhatsApp ile gelen aşağıdaki ham notu resmi, teknik ve düzenli şantiye defteri formatında JSON olarak yaz. Sadece geçerli JSON döndür:
-    {
-      "hava_durumu": "Not geçiyorsa yaz, geçmiyorsa 'Açık / Mevsim Normalleri' yaz",
-      "yapilan_imalat": "Yapılan imalatların teknik şantiye diliyle net açıklaması",
-      "ekip_ekipman": "Çalışan usta, ekip ve iş makinesi bilgisi",
-      "notlar": "Varsa malzeme girişi, aksaklık veya kontrol notu (yoksa 'Olağan saha seyri')"
-    }
-    Ham Saha Notu: "${rawText}"`;
-
-    const geminiRes = await fetch(
-      `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${process.env.GEMINI_API_KEY}`,
-      {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          contents: [{ parts: [{ text: prompt }] }],
-          generationConfig: { responseMimeType: 'application/json' },
-        }),
-      }
+async function ensureTableExists() {
+  await sql`
+    CREATE TABLE IF NOT EXISTS santiye_defteri (
+      id SERIAL PRIMARY KEY,
+      tarih TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
+      gonderen TEXT,
+      hava_durumu TEXT,
+      ham_not TEXT,
+      resmi_tutanak TEXT,
+      fotograf_url TEXT
     );
-
-    const geminiData = await geminiRes.json();
-    const parsed = JSON.parse(geminiData.candidates[0].content.parts[0].text);
-
-    const bugun = new Date().toLocaleDateString('tr-TR', {
-      day: '2-digit',
-      month: '2-digit',
-      year: 'numeric',
-    });
-
-    await supabase.from('santiye_kayitlari').insert({
-      tarih: bugun,
-      hava_durumu: parsed.hava_durumu || 'Belirtilmedi',
-      yapilan_imalat: parsed.yapilan_imalat || rawText,
-      ekip_ekipman: parsed.ekip_ekipman || 'Belirtilmedi',
-      notlar: parsed.notlar || 'Olağan saha seyri',
-      ham_not: rawText,
-      foto_url: publicFotoUrl,
-      gonderen: sender,
-    });
-
-    return NextResponse.json({ status: 'saved' });
-  } catch (err) {
-    console.error('Webhook Hatası:', err);
-    return NextResponse.json({ status: 'error' }, { status: 500 });
-  }
+  `;
 }
+
+async function getBakirkoyWeather(): Promise<string> {
+  try {
+    const res = await fetch(
+      "https://api.open-meteo.com/v1/forecast?latitude=40.9833&longitude=28.8667&current=temperature_2m,relative_humidity_2m,weather_code,wind_speed_10m&timezone=Europe%2FIstanbul",
+      { cache: "no-store" }
+    );
+    const data = await res.json();
+    const cur = data.current;
+    const weatherMap: Record<number, string> = {
+      0: "Açık / Güneşli",
+      1: "Az Bulutlu",
+      2: "Parçalı Bulutlu",
+      3: "Kapalı / Çok Bulutlu",
+      45: "Sisli",
+      51: "Hafif Çiseleyen Yağmur",
+      61: "Hafif Yağmurlu",
+      63: "Orta Şiddette Yağmurlu",
+      65: "Şiddetli Yağmurlu",
+      71: "Kar Yağışlı",
+      80: "Sağanak Yağışlı",
+      95: "Gök Gürültülü Sağanak",
+    };
+    const desc = weatherMap[cur.weather_code] ?? "Parçalı Bulutlu";
+    return `${desc}, ${cur.temperature_2m}°C (Nem: %${cur.relative_humidity_2m}, Rüzgar: ${cur.wind_speed_10m} km/s)`;
