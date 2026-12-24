@@ -87,6 +87,16 @@ async function downloadAndStoreImage(mediaId: string) {
   }
 }
 
+function extractGeminiText(data: Record<string, unknown>): string {
+  const candidates = (data?.candidates as Array<{ content?: { parts?: Array<{ text?: string; thought?: boolean }> } }>) || [];
+  const parts = candidates[0]?.content?.parts || [];
+  return parts
+    .filter((p) => !p.thought && typeof p.text === "string")
+    .map((p) => p.text)
+    .join("\n")
+    .trim();
+}
+
 async function analyzeImageOCR(rawCaption: string, imageData: { base64: string; mimeType: string }) {
   const forcedWaybill = /irsaliye|fiş|fis|fatura|beton|demir|kantar|makbuz|slip|teslimat|malzeme/i.test(rawCaption);
 
@@ -97,7 +107,7 @@ GÖREV:
 1. Görselde üzerinde yazı, tablo, QR kod, barkod, tutar, metraj, firma adı veya belge numarası bulunan herhangi bir kâğıt, e-irsaliye, sevk irsaliyesi, hazır beton fişi, kantar fişi, demir teslimat belgesi, makbuz veya fatura varsa "isWaybill": true döndür. Sadece açık alan, kalıp, demir donatı, kazı gibi fiziksel şantiye sahası fotoğrafıysa "isWaybill": false döndür.
 2. Belge üzerindeki tüm yazıları dikkatle okuyarak alanları doldur.
 
-Sadece geçerli JSON döndür:
+Sadece tek bir JSON objesi döndür:
 {
   "isWaybill": true,
   "tedarikci": "Belgedeki tedarikçi veya beton/demir firması adı",
@@ -112,7 +122,10 @@ Sadece geçerli JSON döndür:
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
         contents: [{ parts: [{ text: prompt }, { inline_data: { mime_type: imageData.mimeType, data: imageData.base64 } }] }],
-        generationConfig: { responseMimeType: "application/json" },
+        generationConfig: {
+          responseMimeType: "application/json",
+          thinkingConfig: { thinkingBudget: 0 },
+        },
       }),
     });
     const data = await res.json();
@@ -126,9 +139,9 @@ Sadece geçerli JSON döndür:
         debugError: data?.error?.message || `HTTP ${res.status}`,
       };
     }
-    const rawText = data?.candidates?.[0]?.content?.parts?.[0]?.text || "{}";
-    const cleaned = rawText.replace(/```json|```/g, "").trim();
-    const parsed = JSON.parse(cleaned);
+    const rawText = extractGeminiText(data);
+    const jsonMatch = rawText.match(/\{[\s\S]*\}/);
+    const parsed = JSON.parse(jsonMatch ? jsonMatch[0] : rawText);
     return {
       isWaybill: forcedWaybill ? true : Boolean(parsed.isWaybill),
       tedarikci: parsed.tedarikci || "Belirtilmemiş",
@@ -177,9 +190,13 @@ Tam olarak şu başlıklarla kısa ve teknik yaz:
     const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${GEMINI_API_KEY}`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ contents: [{ parts }] }),
+      body: JSON.stringify({
+        contents: [{ parts }],
+        generationConfig: { thinkingConfig: { thinkingBudget: 0 } },
+      }),
     });
-    const text = (await res.json())?.candidates?.[0]?.content?.parts?.[0]?.text;
+    const data = await res.json();
+    const text = extractGeminiText(data);
     if (text) return text;
   } catch {
     // Fallback below
