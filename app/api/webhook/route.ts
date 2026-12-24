@@ -8,7 +8,7 @@ if (!process.env.POSTGRES_URL && process.env.DATABASE_URL) {
 
 const VERIFY_TOKEN = process.env.WHATSAPP_VERIFY_TOKEN || "bakirkoy_santiye_2026";
 const WHATSAPP_TOKEN = process.env.WHATSAPP_TOKEN!;
-const GEMINI_API_KEY = process.env.GEMINI_API_KEY!;
+const GEMINI_API_KEY = (process.env.GEMINI_API_KEY || "").trim();
 
 const EKIP_REHBERI: Record<string, string> = {
   "905350294217": "Murat Küçük",
@@ -117,15 +117,14 @@ Sadece tek bir JSON objesi döndür:
 }`;
 
   try {
-    const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${GEMINI_API_KEY}`, {
+    const res = await fetch("https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent", {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: {
+        "Content-Type": "application/json",
+        "x-goog-api-key": GEMINI_API_KEY,
+      },
       body: JSON.stringify({
         contents: [{ parts: [{ text: prompt }, { inline_data: { mime_type: imageData.mimeType, data: imageData.base64 } }] }],
-        generationConfig: {
-          responseMimeType: "application/json",
-          thinkingConfig: { thinkingBudget: 0 },
-        },
       }),
     });
     const data = await res.json();
@@ -187,13 +186,13 @@ Tam olarak şu başlıklarla kısa ve teknik yaz:
   if (latestImage) parts.push({ inline_data: { mime_type: latestImage.mimeType, data: latestImage.base64 } });
 
   try {
-    const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${GEMINI_API_KEY}`, {
+    const res = await fetch("https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent", {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        contents: [{ parts }],
-        generationConfig: { thinkingConfig: { thinkingBudget: 0 } },
-      }),
+      headers: {
+        "Content-Type": "application/json",
+        "x-goog-api-key": GEMINI_API_KEY,
+      },
+      body: JSON.stringify({ contents: [{ parts }] }),
     });
     const data = await res.json();
     const text = extractGeminiText(data);
