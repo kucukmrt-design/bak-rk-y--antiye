@@ -47,6 +47,66 @@ interface SantiyeRow {
   irsaliyeler_json: WaybillEntry[] | null;
 }
 
+async function runGeminiWaybillOCR(photoUrl: string) {
+  const apiKey = (process.env.GEMINI_API_KEY || "").trim();
+  if (!apiKey) {
+    throw new Error("Vercel'de GEMINI_API_KEY tanımlı değil!");
+  }
+
+  const imgRes = await fetch(photoUrl, { cache: "no-store" });
+  if (!imgRes.ok) {
+    throw new Error(`Görsel indirilemedi (HTTP ${imgRes.status})`);
+  }
+  const buffer = Buffer.from(await imgRes.arrayBuffer());
+  const base64 = buffer.toString("base64");
+  const mimeType = imgRes.headers.get("content-type") || "image/jpeg";
+
+  const res = await fetch(
+    `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${apiKey}`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        contents: [
+          {
+            parts: [
+              {
+                text: `Bu Türk e-İrsaliye / sevk irsaliyesi / hazır beton fişi görselindeki tüm yazıları dikkatle oku.
+Özellikle şunları bul:
+1. tedarikci: Üstteki/sağdaki satıcı firma adı (örn: Çolakoğlu Metalurji A.Ş., Akçansa vb.)
+2. malzeme: Mal/Hizmet Cinsi sütunundaki ürünler ve çapları (örn: Ø14-Ø16 Nervürlü İnşaat Demiri)
+3. miktar: Toplam miktar ve birimi (örn: 24.860 KG veya 12 m³)
+4. irsaliye_no: İrsaliye No (örn: COL2026000... veya belge numarası)
+
+Sadece geçerli JSON döndür:
+{"tedarikci": "...", "malzeme": "...", "miktar": "...", "irsaliye_no": "..."}`,
+              },
+              { inline_data: { mime_type: mimeType, data: base64 } },
+            ],
+          },
+        ],
+      }),
+    }
+  );
+
+  const data = await res.json();
+  if (!res.ok || data.error) {
+    throw new Error(data?.error?.message || `Gemini HTTP ${res.status}`);
+  }
+
+  const parts = data?.candidates?.[0]?.content?.parts || [];
+  const rawText = parts
+    .filter((p: { thought?: boolean; text?: string }) => !p.thought && typeof p.text === "string")
+    .map((p: { text: string }) => p.text)
+    .join("\n");
+
+  const jsonMatch = rawText.match(/\{[\s\S]*\}/);
+  if (!jsonMatch) {
+    throw new Error(`JSON bulunamadı: ${rawText.slice(0, 80)}`);
+  }
+  return JSON.parse(jsonMatch[0]);
+}
+
 async function deleteRecordAction(formData: FormData) {
   "use server";
   const id = Number(formData.get("id"));
@@ -69,45 +129,13 @@ async function convertPhotoToWaybillAction(formData: FormData) {
   let irsaliye_no = "-";
 
   try {
-    const imgRes = await fetch(photoUrl);
-    const buffer = Buffer.from(await imgRes.arrayBuffer());
-    const base64 = buffer.toString("base64");
-    const mimeType = imgRes.headers.get("content-type") || "image/jpeg";
-
-    const res = await fetch(
-      `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${process.env.GEMINI_API_KEY}`,
-      {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          contents: [
-            {
-              parts: [
-                {
-                  text: `Bu inşaat irsaliyesi / e-irsaliye / fiş belgesini oku ve sadece geçerli JSON döndür: {"tedarikci": "Firma adı", "malzeme": "Malzeme cinsi ve çapları", "miktar": "Toplam miktar ve birim (örn: 18.540 kg)", "irsaliye_no": "Belge/İrsaliye no"}`,
-                },
-                { inline_data: { mime_type: mimeType, data: base64 } },
-              ],
-            },
-          ],
-          generationConfig: {
-            responseMimeType: "application/json",
-            thinkingConfig: { thinkingBudget: 0 },
-          },
-        }),
-      }
-    );
-    const data = await res.json();
-    const parts = data?.candidates?.[0]?.content?.parts || [];
-    const rawText = parts.filter((p: { thought?: boolean; text?: string }) => !p.thought && p.text).map((p: { text: string }) => p.text).join("\n");
-    const jsonMatch = rawText.match(/\{[\s\S]*\}/);
-    const parsed = JSON.parse(jsonMatch ? jsonMatch[0] : rawText);
+    const parsed = await runGeminiWaybillOCR(photoUrl);
     tedarikci = parsed.tedarikci || tedarikci;
     malzeme = parsed.malzeme || malzeme;
     miktar = parsed.miktar || miktar;
     irsaliye_no = parsed.irsaliye_no || irsaliye_no;
-  } catch {
-    // Fallback values kept
+  } catch (err: unknown) {
+    malzeme = `⚠️ ${err instanceof Error ? err.message : "OCR Hatası"}`;
   }
 
   const current = (await sql`SELECT fotograflar_json, irsaliyeler_json FROM santiye_defteri WHERE id = ${rowId} LIMIT 1;`).rows[0];
@@ -129,6 +157,39 @@ async function convertPhotoToWaybillAction(formData: FormData) {
       irsaliyeler_json = ${JSON.stringify(updatedWaybills)}::jsonb
     WHERE id = ${rowId};
   `;
+  revalidatePath("/");
+}
+
+async function reScanWaybillAction(formData: FormData) {
+  "use server";
+  const rowId = Number(formData.get("rowId"));
+  const index = Number(formData.get("index"));
+  if (!rowId || Number.isNaN(index)) return;
+
+  const current = (await sql`SELECT irsaliyeler_json FROM santiye_defteri WHERE id = ${rowId} LIMIT 1;`).rows[0];
+  if (!current) return;
+
+  const list: WaybillEntry[] = Array.isArray(current.irsaliyeler_json) ? [...current.irsaliyeler_json] : [];
+  const item = list[index];
+  if (!item?.foto_url) return;
+
+  try {
+    const parsed = await runGeminiWaybillOCR(item.foto_url);
+    list[index] = {
+      ...item,
+      tedarikci: parsed.tedarikci || item.tedarikci,
+      malzeme: parsed.malzeme || item.malzeme,
+      miktar: parsed.miktar || item.miktar,
+      irsaliye_no: parsed.irsaliye_no || item.irsaliye_no,
+    };
+  } catch (err: unknown) {
+    list[index] = {
+      ...item,
+      malzeme: `⚠️ ${err instanceof Error ? err.message : "OCR Hatası"}`,
+    };
+  }
+
+  await sql`UPDATE santiye_defteri SET irsaliyeler_json = ${JSON.stringify(list)}::jsonb WHERE id = ${rowId};`;
   revalidatePath("/");
 }
 
@@ -331,7 +392,7 @@ export default async function Home() {
                                 <th style={{ padding: "9px 12px" }}>Malzeme</th>
                                 <th style={{ padding: "9px 12px" }}>Miktar</th>
                                 <th style={{ padding: "9px 12px" }}>Belge No</th>
-                                <th style={{ padding: "9px 12px", textAlign: "right" }}>Görsel</th>
+                                <th style={{ padding: "9px 12px", textAlign: "right" }}>İşlem</th>
                               </tr>
                             </thead>
                             <tbody>
@@ -343,7 +404,26 @@ export default async function Home() {
                                   <td style={{ padding: "9px 12px" }}>{w.malzeme}</td>
                                   <td style={{ padding: "9px 12px", fontWeight: 700, color: "#047857" }}>{w.miktar}</td>
                                   <td style={{ padding: "9px 12px", fontFamily: "monospace" }}>{w.irsaliye_no}</td>
-                                  <td style={{ padding: "9px 12px", textAlign: "right" }}>
+                                  <td style={{ padding: "9px 12px", textAlign: "right", whiteSpace: "nowrap" }}>
+                                    <form action={reScanWaybillAction} style={{ display: "inline", marginRight: "6px" }}>
+                                      <input type="hidden" name="rowId" value={row.id} />
+                                      <input type="hidden" name="index" value={idx} />
+                                      <button
+                                        type="submit"
+                                        style={{
+                                          background: "#fffbeb",
+                                          border: "1px solid #fcd34d",
+                                          color: "#92400e",
+                                          padding: "3px 8px",
+                                          borderRadius: "5px",
+                                          fontSize: "12px",
+                                          fontWeight: 600,
+                                          cursor: "pointer",
+                                        }}
+                                      >
+                                        🔄 Oku
+                                      </button>
+                                    </form>
                                     <a href={w.foto_url} target="_blank" rel="noreferrer" style={{ background: "#f1f5f9", border: "1px solid #cbd5e1", color: "#0f172a", padding: "3px 8px", borderRadius: "5px", fontSize: "12px", fontWeight: 600, textDecoration: "none" }}>
                                       Aç ↗
                                     </a>
