@@ -26,6 +26,39 @@ function resolveSenderName(rawPhone: string, profileName?: string): string {
   return profileName?.trim() || rawPhone;
 }
 
+// --- YASAKLI KELİME / SOHBET FİLTRESİ ---
+const YASAKLI_SOHBET_KELIMELERI = new Set([
+  "merhaba", "selam", "selamlar", "slm", "mrb",
+  "günaydın", "gunaydin", "tünaydın", "tunaydin",
+  "iyi akşamlar", "iyi aksamlar", "iyi geceler",
+  "iyi çalışmalar", "iyi calismalar", "kolay gelsin",
+  "tamam", "tamamdır", "tamamdir", "ok", "okey", "olur",
+  "eyvallah", "eyw", "sağol", "sagol", "sağolasın", "sagolasin",
+  "teşekkürler", "tesekkurler", "teşekkür ederim", "tesekkur ederim",
+  "anlaşıldı", "anlasildi", "aynen", "evet", "hayır", "hayir",
+  "test", "deneme", "naber", "nasılsın", "nasilsin"
+]);
+
+function isBlockedChatter(rawText: string): boolean {
+  const cleaned = rawText
+    .toLowerCase()
+    .replace(/[.,!?;:'"()\-_👍👌🙏✅❌👋🤝💪]/g, "")
+    .trim();
+
+  if (cleaned.length < 4) return true;
+  return YASAKLI_SOHBET_KELIMELERI.has(cleaned);
+}
+
+const STANDART_FORMAT_UYARISI = `⚠️ *Kayıt Eklenmedi — Standart Format Uyarısı*
+
+Günlük şantiye tutanağının temiz tutulması için selamlaşma ve sohbet ifadeleri ("merhaba", "tamam", "eyvallah" vb.) deftere işlenmemektedir.
+
+Lütfen sahadan yalnızca aşağıdaki standart formatta bildirim yapın:
+• *İmalat:* [Kat/Bölge] - [Yapılan İş] _(Örn: 2. Kat - Kolon donatı imalatı tamamlandı)_
+• *Ekip:* Ekip: [Branş ve sayı] _(Örn: Ekip: 5 kalıpçı, 4 demirci)_
+• *İrsaliye / Fiş:* Doğrudan net fotoğrafını gönderin.
+• *Komutlar:* Güncel tutanak için *rapor*, hatalı son kaydınızı silmek için *iptal* yazabilirsiniz.`;
+
 interface NoteEntry { saat: string; gonderen: string; metin: string; }
 interface PhotoEntry { url: string; saat: string; gonderen?: string; aciklama: string; }
 interface WaybillEntry { saat: string; gonderen?: string; tedarikci: string; malzeme: string; miktar: string; irsaliye_no: string; foto_url: string; }
@@ -97,6 +130,42 @@ function extractGeminiText(data: Record<string, unknown>): string {
     .map((p) => p.text)
     .join("\n")
     .trim();
+}
+
+async function standardizeNoteText(rawText: string): Promise<string> {
+  const prompt = `Sen Aydın&Mirkon&Pera ortaklığının Bakırköy 936 Ada 536 Parsel Kentsel Dönüşüm şantiyesinin kıdemli şantiye şefisin.
+Sahadan gelen aşağıdaki ham mesajı resmi günlük şantiye defteri diline çevir ve başına tek bir kategori etiketi ekle.
+
+Kategoriler: [İMALAT], [EKİP], [MALZEME], [UYARI/İSG]
+
+Kurallar:
+- Yalnızca tek satırlık standart cümleyi döndür; ek açıklama, tırnak veya yorum yazma.
+- Kat bilgilerini, ölçüleri, adetleri ve teknik terimleri eksiksiz koru.
+- Günlük konuşma dilini kısa, net ve resmi mühendislik tutanak diline çevir.
+
+Örnek 1: "ustalar 2. katın kolon kalıbını bitirdi yarın demire geçicez" -> [İMALAT] 2. Kat kolon kalıp imalatı tamamlandı; bir sonraki iş günü donatı montajına başlanacaktır.
+Örnek 2: "bugün 6 kalıpçı 4 demirci var sahada" -> [EKİP] Sahada 6 kalıpçı ve 4 demirci personeli ile çalışılmaktadır.
+
+Ham Mesaj: "${rawText}"`;
+
+  try {
+    const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${GEMINI_MODEL}:generateContent`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "x-goog-api-key": GEMINI_API_KEY,
+      },
+      body: JSON.stringify({
+        contents: [{ parts: [{ text: prompt }] }],
+        generationConfig: { temperature: 0.1, maxOutputTokens: 150 },
+      }),
+    });
+    const data = await res.json();
+    const formatted = extractGeminiText(data);
+    return formatted || rawText;
+  } catch {
+    return rawText;
+  }
 }
 
 async function analyzeImageOCR(rawCaption: string, imageData: { base64: string; mimeType: string }) {
@@ -253,9 +322,11 @@ export async function POST(req: NextRequest) {
       }
     }
 
-    // Kullanıcı sadece "rapor" veya "tutanak" yazdıysa o günün güncel özetini WhatsApp'tan gönder
     if (message.type === "text") {
-      const cmd = message.text.body.trim().toLowerCase();
+      const rawText = message.text.body.trim();
+      const cmd = rawText.toLowerCase();
+
+      // 1. RAPOR KOMUTU
       if (cmd === "rapor" || cmd === "tutanak" || cmd === "özet" || cmd === "ozet") {
         const existing = (await sql`SELECT resmi_tutanak FROM santiye_defteri WHERE gun_anahtari = ${dayKey} LIMIT 1;`).rows[0];
         const msg = existing?.resmi_tutanak
@@ -263,6 +334,71 @@ export async function POST(req: NextRequest) {
           : `ℹ️ ${dayKey} tarihi için henüz kayıt bulunmuyor.\n🌐 Panel: https://bakirkoysantiye.vercel.app`;
         await sendWhatsAppText(phoneNumberId, rawFrom, msg);
         return NextResponse.json({ status: "report_sent" }, { status: 200 });
+      }
+
+      // 2. İPTAL KOMUTU (Kullanıcının bugünkü son kaydını geri alır)
+      if (cmd === "iptal" || cmd === "sil" || cmd === "geri al") {
+        const rowRes = await sql`
+          SELECT id, hava_durumu, notlar_json, fotograflar_json, irsaliyeler_json
+          FROM santiye_defteri WHERE gun_anahtari = ${dayKey} LIMIT 1;
+        `;
+        const row = rowRes.rows[0];
+        if (!row) {
+          await sendWhatsAppText(phoneNumberId, rawFrom, `ℹ️ ${dayKey} tarihi için silinecek bir kayıt bulunamadı.`);
+          return NextResponse.json({ status: "nothing_to_undo" }, { status: 200 });
+        }
+
+        const notesList: NoteEntry[] = row.notlar_json || [];
+        const photosList: PhotoEntry[] = row.fotograflar_json || [];
+        const waybillsList: WaybillEntry[] = row.irsaliyeler_json || [];
+
+        let deletedDesc = "";
+        const lastNoteIdx = [...notesList].map((n) => n.gonderen).lastIndexOf(senderName);
+        if (lastNoteIdx !== -1) {
+          const [removed] = notesList.splice(lastNoteIdx, 1);
+          deletedDesc = `Not: "${removed.metin}"`;
+        } else {
+          const lastWbIdx = [...waybillsList].map((w) => w.gonderen).lastIndexOf(senderName);
+          if (lastWbIdx !== -1) {
+            const [removed] = waybillsList.splice(lastWbIdx, 1);
+            deletedDesc = `İrsaliye: ${removed.tedarikci} (${removed.malzeme})`;
+          } else {
+            const lastPhotoIdx = [...photosList].map((p) => p.gonderen).lastIndexOf(senderName);
+            if (lastPhotoIdx !== -1) {
+              photosList.splice(lastPhotoIdx, 1);
+              deletedDesc = "Son yüklenen saha fotoğrafı";
+            }
+          }
+        }
+
+        if (!deletedDesc) {
+          await sendWhatsAppText(phoneNumberId, rawFrom, `ℹ️ Bugün sizin tarafınızdan eklenmiş silinecek bir kayıt bulunamadı.`);
+          return NextResponse.json({ status: "nothing_to_undo_for_user" }, { status: 200 });
+        }
+
+        const updatedReport = (notesList.length > 0 || waybillsList.length > 0 || photosList.length > 0)
+          ? await buildDailyReport(dayKey, row.hava_durumu || "", notesList, waybillsList, photosList)
+          : "";
+        const updatedRaw = notesList.map((n) => `[${n.saat} - ${n.gonderen}] ${n.metin}`).join("\n");
+
+        await sql`
+          UPDATE santiye_defteri
+          SET notlar_json = ${JSON.stringify(notesList)}::jsonb,
+              fotograflar_json = ${JSON.stringify(photosList)}::jsonb,
+              irsaliyeler_json = ${JSON.stringify(waybillsList)}::jsonb,
+              ham_not = ${updatedRaw},
+              resmi_tutanak = ${updatedReport}
+          WHERE id = ${row.id};
+        `;
+
+        await sendWhatsAppText(phoneNumberId, rawFrom, `🗑️ Son kaydınız silindi (${senderName}):\n• ${deletedDesc}`);
+        return NextResponse.json({ status: "undone" }, { status: 200 });
+      }
+
+      // 3. YASAKLI KELİME / SOHBET FİLTRESİ
+      if (isBlockedChatter(rawText)) {
+        await sendWhatsAppText(phoneNumberId, rawFrom, STANDART_FORMAT_UYARISI);
+        return NextResponse.json({ status: "blocked_chatter_warned" }, { status: 200 });
       }
     }
 
@@ -273,8 +409,9 @@ export async function POST(req: NextRequest) {
     let shortConfirmation = "";
 
     if (message.type === "text") {
-      newNotes.push({ saat: timeStr, gonderen: senderName, metin: message.text.body.trim() });
-      shortConfirmation = `✅ Not eklendi (${senderName} • ${timeStr})\n_(Güncel tutanağı görmek için "rapor" yazabilirsiniz)_`;
+      const standardizedNote = await standardizeNoteText(message.text.body.trim());
+      newNotes.push({ saat: timeStr, gonderen: senderName, metin: standardizedNote });
+      shortConfirmation = `✅ Standart kayıt eklendi (${senderName} • ${timeStr})\n• ${standardizedNote}\n_(Hatalıysa "iptal", tutanak için "rapor" yazabilirsiniz)_`;
     } else if (message.type === "image") {
       const caption = (message.image?.caption || "").trim();
       storedImage = await downloadAndStoreImage(message.image.id);
@@ -293,7 +430,10 @@ export async function POST(req: NextRequest) {
           shortConfirmation = `📦 İrsaliye işlendi (${senderName} • ${timeStr})\n• ${wb.tedarikci} | ${wb.malzeme} | ${wb.miktar} (No: ${wb.irsaliye_no})`;
         } else {
           newPhotos.push({ url: storedImage.url, saat: timeStr, gonderen: senderName, aciklama: caption || "Saha imalat fotoğrafı" });
-          if (caption) newNotes.push({ saat: timeStr, gonderen: senderName, metin: caption });
+          if (caption) {
+            const standardizedCaption = await standardizeNoteText(caption);
+            newNotes.push({ saat: timeStr, gonderen: senderName, metin: standardizedCaption });
+          }
           shortConfirmation = `📸 Saha fotoğrafı eklendi (${senderName} • ${timeStr})${ocr.debugError ? `\n_(OCR Bilgi: ${ocr.debugError})_` : ""}`;
         }
       }
